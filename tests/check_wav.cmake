@@ -1,0 +1,12 @@
+# Regression fingerprints of our example output, not hardware recordings.
+set(ym2612 "11218ef42de83524319eba67e8d111d5f65beeef1c21a40799670d8595dd4d33")
+set(sn76489 "fe396e5220324d145875ecb7211abb56cb1a9f9c4693c71de617c6e1c30c6925")
+set(wav "${CMAKE_CURRENT_BINARY_DIR}/${CHIP}.wav")
+execute_process(COMMAND "${PROGRAM}" "${wav}" RESULT_VARIABLE status)
+if(NOT status STREQUAL "0")
+    message(FATAL_ERROR "${CHIP} render failed: ${status}")
+endif()
+file(SHA256 "${wav}" actual)
+if(NOT actual STREQUAL "${${CHIP}}")
+    message(FATAL_ERROR "${CHIP} WAV changed: ${actual}")
+endif()
