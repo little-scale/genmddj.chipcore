@@ -63,8 +63,16 @@ Without CMake, compile `src/ym2612.c` and/or `src/sn76489.c` as C99 with
 
 - [Register programming, clocks, levels and reset modes](docs/INTEGRATION.md)
 - [Tests, provenance and known limits](docs/VERIFICATION.md)
-- [MIT license](LICENSE)
 
 This is an initial development snapshot. Pin a commit in downstream
 projects and rerun the audio tests before updating. The API retains
 the `gmdj_` prefix for compatibility.
+
+## License
+
+[MIT No Attribution (MIT-0)](LICENSE). You can use, modify and redistribute
+chipcore in open-source or commercial projects without including a credit
+or a copy of the license.
+
+Attribution is appreciated but not required. If you build something
+interesting with these cores, I'd love to hear about it!

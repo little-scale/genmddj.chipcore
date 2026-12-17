@@ -8,6 +8,10 @@ headers, generated table, generator and unit tests were byte-compared
 with the source checkout at import. No tracker, ROM data, samples,
 third-party emulator code, plugin SDK or comparison recordings are included.
 
+Sebastian Tomczak is releasing these standalone sources under
+[MIT-0](../LICENSE). This does not change the license of the GENMDDJ
+player or any external comparison tools.
+
 ## What you can reproduce
 
 Run the three build commands in the [README](../README.md). The two
