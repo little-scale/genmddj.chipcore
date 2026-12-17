@@ -5,6 +5,10 @@ Two register-level sound chips in portable C99, extracted from the
 writes, advance the clock and read the voices separately. Use either chip
 alone or both in the same host.
 
+[Hear both chips in the GENMDDJ Player](https://little-scale.github.io/genmddj/).
+Choose **Demo → Play** or open a local `.gmdj` song. The browser player
+adds sequencing, resampling and WAV export around the same C cores.
+
 | Core | Output per step | Clock per step |
 | --- | --- | --- |
 | [YM2612 / OPN2](include/gmdj/ym2612.h) | Six individual channels and a panned stereo mix | YM input clock ÷ 144 |
@@ -64,9 +68,11 @@ Without CMake, compile `src/ym2612.c` and/or `src/sn76489.c` as C99 with
 - [Register programming, clocks, levels and reset modes](docs/INTEGRATION.md)
 - [Tests, provenance and known limits](docs/VERIFICATION.md)
 
-This is an initial development snapshot. Pin a commit in downstream
-projects and rerun the audio tests before updating. The API retains
-the `gmdj_` prefix for compatibility.
+The latest YM2612 update improves live SSG-EG edits, pitch changes
+around envelope repeats and channel 3 routing during CSM retriggers.
+The SN76489 is unchanged. The register API retains the `gmdj_` prefix.
+This is still a development snapshot: pin a commit and rerun the audio
+tests before updating downstream projects.
 
 ## License
 

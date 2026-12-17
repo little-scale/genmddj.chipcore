@@ -47,6 +47,7 @@ struct ym_operator {
     uint8_t ssg_holding;
     uint8_t ssg_high_latch;
     uint8_t ssg_prior_high;
+    uint8_t ssg_fast_latch;
     uint8_t ssg_increment;
     uint8_t manual_release;
     uint8_t attack_wait;
@@ -124,7 +125,9 @@ struct gmdj_ym2612 {
     uint8_t csm_m1;      /* $28 is sampled after M1, before M2/C1/C2 */
     uint8_t csm_level[YM_OPERATORS]; /* bit 7 marks a TL override at reload */
     uint8_t csm_repeat_mask;
+    uint8_t csm_fast_mask; /* instantaneous attacks at the release latch */
     uint8_t csm_load_late;
+    uint8_t f3_feedback; /* M1 feedback read on the previous scan */
     uint8_t csm_join, csm_leave, csm_stop_early;
     uint8_t envelope_subcycle;
     uint8_t discrete;
@@ -424,19 +427,41 @@ static void envelope_step(struct ym_operator *op, uint32_t counter,
     }
 }
 
-static uint16_t effective_envelope(const struct ym_operator *op) {
+static uint16_t effective_envelope(const struct ym_operator *op, int gx_output) {
     if ((op->ssg_eg & 8u) != 0u &&
         op->envelope_state != GMDJ_YM2612_RELEASE &&
         op->envelope_state != GMDJ_YM2612_OFF) {
-        return op->ssg_inverted != 0u ?
+        /* GX reads direction before the current output, one slot before
+         * the repeat changes the envelope. LLE uses the previous latch.
+         * Keep the stored latch intact: key-off samples the direction
+         * independently, using the level before the last pulse. */
+        unsigned inverted = op->ssg_inverted;
+        if (gx_output && op->key_on && op->envelope >= 512u &&
+            (op->ssg_eg & 0x0au) == 0x0au) {
+            if (op->ssg_eg & 1u) inverted = 1u ^ ((op->ssg_eg >> 2) & 1u);
+            else inverted ^= 1u;
+        }
+        return inverted ?
             (uint16_t)((512u - op->envelope) & YM_ENV_MAX) : op->envelope;
     }
     return op->envelope;
 }
 
-static void restart_envelope(struct ym_operator *op, uint8_t key_code) {
+static int instant_attack(const struct ym_operator *op, uint8_t key_code) {
+    return 2u * op->attack_rate + (key_code >> (3u - op->rate_scale)) >= 62u;
+}
+
+/* A live edit can recompute the previous envelope pulse. Latch
+ * the repeat threshold and its rate together on either path. */
+static void latch_ssg_level(struct ym_operator *op, uint8_t key_code) {
+    op->ssg_high_latch = op->envelope >= 512u;
+    if (op->ssg_high_latch && op->key_on)
+        op->ssg_fast_latch = instant_attack(op, key_code);
+}
+
+static void start_attack(struct ym_operator *op, uint8_t key_code, int fast) {
     set_envelope_state(op, GMDJ_YM2612_ATTACK, key_code);
-    if (op->effective_rate >= 62u) {
+    if (fast) {
         op->envelope = 0u;
         set_envelope_state(op,
                            op->sustain_threshold == 0u ?
@@ -450,12 +475,16 @@ static void restart_envelope(struct ym_operator *op, uint8_t key_code) {
     }
 }
 
+static void restart_envelope(struct ym_operator *op, uint8_t key_code) {
+    start_attack(op, key_code, instant_attack(op, key_code));
+}
+
 /* The SSG transition circuit is evaluated before every native sample, not
  * only on an envelope-counter tick. This matters during a slow attack: while
  * attenuation remains above $1FF, alternate shapes can invert on each sample
  * and non-alternate shapes repeatedly reset phase. */
 static void update_ssg_envelope(struct ym_operator *op, uint8_t key_code,
-                                uint8_t discrete) {
+                                uint8_t discrete, int bus_clock) {
     uint8_t attack_inverted;
     /* A manually keyed slot sees the high bit latched before the last
      * EG step. Delay both the rising edge in decay and the falling
@@ -486,9 +515,17 @@ static void update_ssg_envelope(struct ym_operator *op, uint8_t key_code,
     } else {
         op->phase = 0u;
     }
-    if (op->envelope_state != GMDJ_YM2612_ATTACK ||
-        (discrete && op->key_on && op->effective_rate >= 62 && op->attack_wait <= 1)) {
-        restart_envelope(op, key_code);
+    /* The high bit and fast-attack decision travel together, even if
+     * a scheduled pitch change crosses the threshold mid-attack. Direct
+     * writes already resolve their overlap with a running attack. */
+    int attacking = op->envelope_state == GMDJ_YM2612_ATTACK;
+    int held = discrete && op->key_on;
+    int fast = held && (bus_clock || !attacking) ?
+               op->ssg_fast_latch : instant_attack(op, key_code);
+    if (!attacking || (held && fast && op->attack_wait <= 1)) {
+        /* An instant restart uses this slot; D1 waits for the next pulse. */
+        start_attack(op, key_code, fast);
+        if (held && attacking && fast) op->attack_wait = 1;
         if (!op->ssg_holding) op->pulse_age = 0;
         op->sustain_age = op->envelope_state == GMDJ_YM2612_SUSTAIN;
         if (discrete && op->key_on && !op->envelope && !op->sustain_threshold)
@@ -549,13 +586,14 @@ static int32_t quantize_carrier(int32_t output) {
     return signed_floor_shift(output, 5u) * 32;
 }
 
-static int32_t run_operator(struct ym_operator *op, int32_t modulation,
+static int32_t run_operator(const gmdj_ym2612 *ym, struct ym_operator *op, int32_t modulation,
                             uint32_t phase_increment,
                             uint16_t amplitude_modulation,
                             uint8_t carrier, uint8_t test, uint8_t csm) {
     /* $21.5 bypasses EG attenuation, not TL or AM, even on idle slots. */
     if (op->scan_test) test = op->scan_test;
-    uint16_t envelope = (test & 0x20u) ? 0u : effective_envelope(op);
+    uint16_t envelope = (test & 0x20u) ? 0u :
+        effective_envelope(op, ym->bus_clock && !ym->early_timing);
     int32_t output;
     if (envelope >= YM_ENV_MAX) {
         output = 0;
@@ -634,12 +672,14 @@ static uint32_t next_eg_counter(const gmdj_ym2612 *ym) {
     return ym->envelope_counter == 4095u ? 1u : ym->envelope_counter + 1u;
 }
 
-/* Retire the SSG crossing only AFTER this operator fed the mixer or
- * its next modulator. This applies to the extra M1 slot at CSM exit
- * as well as the ordinary per-scan step, independently of /3 pulses. */
-static int finish_ssg_release(struct ym_operator *op) {
-    if (!(op->ssg_eg & 8u) || op->envelope_state != GMDJ_YM2612_RELEASE ||
-        op->envelope < 512u) return 0;
+/* Retire the crossing after this operator has fed the mixer/modulator.
+ * The discrete EG tests bit 9 in SSG mode, bits 9..4 all set otherwise.
+ * The latter range is already silent, but a slow retrigger can reveal
+ * the difference between starting at 1008..1022 and starting at OFF.
+ * Test every scan (including M1 at CSM exit), not just the /3 pulse. */
+static int finish_release(struct ym_operator *op) {
+    unsigned threshold = (op->ssg_eg & 8u) ? 512u : 1008u;
+    if (op->envelope_state != GMDJ_YM2612_RELEASE || op->envelope < threshold) return 0;
     op->envelope = YM_ENV_MAX;
     set_envelope_state(op, GMDJ_YM2612_OFF, 0);
     return 1;
@@ -654,15 +694,15 @@ static void resume_f3_m1(gmdj_ym2612 *ym, uint8_t lfo_phase) {
     uint16_t fnum;
     uint8_t block;
     operator_frequency(ym, 2, 0, &fnum, &block);
-    int32_t fb = m1_feedback(op, ch->feedback);
+    int32_t fb = m1_feedback(op, ym->f3_feedback);
     uint32_t inc = phase_increment_for(op, fnum, block, ch->fms, lfo_phase, ym->lfo & 8u, 1);
-    run_operator(op, fb, inc, operator_amplitude_modulation(op, ch->ams, lfo_phase),
+    run_operator(ym, op, fb, inc, operator_amplitude_modulation(op, ch->ams, lfo_phase),
                  0, ym->registers[0][0x21] & 0x38, 0);
     /* The repeat consumes this slot even when the next /3 pulse
      * isn't until later; don't consume that later slot instead. */
     if (ym->csm_repeat_mask & 1u) {
         ym->csm_repeat_mask &= ~1u;
-    } else if (!finish_ssg_release(op) && ym->envelope_subcycle == 2 && !op->attack_wait) {
+    } else if (!finish_release(op) && ym->envelope_subcycle == 2 && !op->attack_wait) {
         envelope_step(op, next_eg_counter(ym), frequency_key_code(fnum, block), 1);
     }
 }
@@ -706,12 +746,29 @@ static int32_t run_channel(gmdj_ym2612 *ym, size_t channel_index,
         }
     }
     unsigned fb = channel->feedback;
-    if (channel->route_cut)
-        fb = ((channel->route_cut > 3 ? channel->route_old : channel->route_new) >> 3) & 7;
+    if (channel->route_cut) {
+        /* In GX the last channel visit reads feedback before a B0
+         * latch at that visit. The low-level model already sees the
+         * new feedback there. Carrier routing has the same cuts. */
+        unsigned control = channel->route_cut > 3 && !ym->early_timing ?
+                           channel->route_old : channel->route_new;
+        fb = (control >> 3) & 7;
+    }
+    /* Feedback is prepared one M1 visit ahead of the carrier.
+     * CSM delays M1 to line up with the other operators, but does
+     * not move the feedback read. Save it even across a mode edge. */
+    if (channel_index == 2 && ym->discrete) {
+        unsigned prior = ym->f3_feedback;
+        ym->f3_feedback = (uint8_t)fb;
+        if (csm || ym->csm_leave) fb = prior;
+    }
     int32_t feedback = m1_feedback(op, fb);
 
     uint8_t slot_output = ym->discrete || test;
-    int32_t prior_m1 = op[0].previous_output[1];
+    /* A mid-scan algorithm write needs both the current and prior M1.
+     * Timer A synchronizes M1 with the other slots through the exit scan. */
+    int sync = csm || (channel_index == 2 && ym->csm_leave);
+    int32_t prior_m1 = op[0].previous_output[sync ? 0 : 1];
     /* On entry M1 has already computed this scan. Retire its output
      * without adding an extra sample to the feedback delay line. */
     int hold = channel_index == 2 && ym->csm_join;
@@ -721,7 +778,7 @@ static int32_t run_channel(gmdj_ym2612 *ym, size_t channel_index,
         ym->f1_m1_test = op[0].scan_test ? op[0].scan_test : test;
     }
     if (!hold) {
-        output[0] = run_operator(&op[0], feedback, phase_increment[0],
+        output[0] = run_operator(ym, &op[0], feedback, phase_increment[0],
                                  amplitude_modulation[0],
                                  (uint8_t)((carriers & 1u) && !slot_output), test, csm);
     }
@@ -735,14 +792,14 @@ static int32_t run_channel(gmdj_ym2612 *ym, size_t channel_index,
         unsigned route2 = cut >= 2 ? old : next;
         unsigned route3 = cut >= 3 ? old : next;
         int32_t prior_c1 = op[1].previous_output[0];
-        int32_t m1 = op[0].previous_output[1];
+        int32_t m1 = op[0].previous_output[sync ? 0 : 1];
         m2 = (old <= 2 ? prior_c1 : 0) + (old == 1 || old == 5 ? prior_m1 : 0);
         c1 = route1 == 0 || (route1 >= 3 && route1 <= 6) ? m1 : 0;
-        output[2] = run_operator(&op[2], m2, phase_increment[2], amplitude_modulation[2], 0, test, 0);
-        output[1] = run_operator(&op[1], c1, phase_increment[1], amplitude_modulation[1], 0, test, 0);
+        output[2] = run_operator(ym, &op[2], m2, phase_increment[2], amplitude_modulation[2], 0, test, csm);
+        output[1] = run_operator(ym, &op[1], c1, phase_increment[1], amplitude_modulation[1], 0, test, csm);
         c2 = (route2 <= 4 ? output[2] : 0) + (route2 == 3 ? prior_c1 : 0)
              + (route2 == 2 || route2 == 5 ? m1 : 0);
-        output[3] = run_operator(&op[3], c2, phase_increment[3], amplitude_modulation[3], 1, test, 0);
+        output[3] = run_operator(ym, &op[3], c2, phase_increment[3], amplitude_modulation[3], 1, test, csm);
         channel->carrier[0] = route1 == 7 ? quantize_carrier(m1) / 32 : 0;
         channel->carrier[1] = route2 >= 5 ? quantize_carrier(output[2]) / 32 : 0;
         channel->carrier[2] = route3 >= 4 ? quantize_carrier(output[1]) / 32 : 0;
@@ -758,7 +815,7 @@ static int32_t run_channel(gmdj_ym2612 *ym, size_t channel_index,
      * behind the other operators. The synchronized F3 pulse does not
      * have this skew: delaying M1 splits a single CSM attack in two. */
     if (slot_output) {
-        if (!csm && !(channel_index == 2 && ym->csm_leave))
+        if (!sync)
             output[0] = op[0].previous_output[hold ? 0 : 1];
         /* Algorithm 7 still feeds back the full precision M1 result. */
         if (carriers & 1u) output[0] = quantize_carrier(output[0]);
@@ -801,7 +858,7 @@ static int32_t run_channel(gmdj_ym2612 *ym, size_t channel_index,
         break;
     }
 
-    output[2] = run_operator(&op[2], m2, phase_increment[2],
+    output[2] = run_operator(ym, &op[2], m2, phase_increment[2],
                              amplitude_modulation[2],
                              (uint8_t)(carriers & 4u), test, csm);
     if (channel->algorithm <= 4u) {
@@ -812,7 +869,7 @@ static int32_t run_channel(gmdj_ym2612 *ym, size_t channel_index,
 
     /* Keep C1's full output: a B0 edit can make yesterday's carrier
      * today's modulation input. Only the carrier sum loses low bits. */
-    output[1] = run_operator(&op[1], c1, phase_increment[1],
+    output[1] = run_operator(ym, &op[1], c1, phase_increment[1],
                              amplitude_modulation[1], 0, test, csm);
     if (channel->algorithm <= 3u) {
         memory += output[1];
@@ -820,7 +877,7 @@ static int32_t run_channel(gmdj_ym2612 *ym, size_t channel_index,
         result = carrier_sum(result, quantize_carrier(output[1]), slot_output);
     }
 
-    output[3] = run_operator(&op[3], c2, phase_increment[3],
+    output[3] = run_operator(ym, &op[3], c2, phase_increment[3],
                              amplitude_modulation[3],
                              (uint8_t)(carriers & 8u), test, csm);
     result = carrier_sum(result, output[3], slot_output);
@@ -880,7 +937,7 @@ static void update_pending_rate(struct ym_operator *op, uint8_t key_code, unsign
         envelope_step(op, op->pulse_counter, key_code, 1);
     if (op->pulse_age == 2) {
         op->envelope_before_step = op->envelope;
-        op->ssg_high_latch = op->envelope >= 512;
+        latch_ssg_level(op, key_code);
         op->ssg_increment = 0;
     }
 }
@@ -897,7 +954,7 @@ static void write_ssg_shape(struct ym_operator *op, uint8_t value, uint8_t code,
     int attacking = op->envelope_state == GMDJ_YM2612_ATTACK;
     if (live && !overlap && !attacking && !op->ssg_holding &&
         (previous == 9 || previous == 15) && op->ssg_high_latch)
-        update_ssg_envelope(op, code, 1);
+        update_ssg_envelope(op, code, 1, 0);
 
     /* Preserve the raw direction latch through a polarity change. */
     op->ssg_inverted ^= (uint8_t)(((previous ^ value) >> 2) & 1u);
@@ -917,11 +974,11 @@ static void write_ssg_shape(struct ym_operator *op, uint8_t value, uint8_t code,
                (op->ssg_holding || (!(previous & 8u) && op->ssg_high_latch))) {
         /* Leaving hold, or enabling SSG on a faded carrier, clocks
          * the first repeat immediately if the high bit was latched. */
-        int instant = 2u * op->attack_rate + (code >> (3u - op->rate_scale)) >= 62u;
+        int instant = instant_attack(op, code);
         if (overlap == 2 && op->ssg_prior_high) {
-            update_ssg_envelope(op, code, 1);
+            update_ssg_envelope(op, code, 1, 0);
             if (mode == 8) op->phase = op->phase_increment;
-            op->ssg_high_latch = op->envelope >= 512;
+            latch_ssg_level(op, code);
             if (!instant && op->pulse_age == 1)
                 envelope_step(op, op->pulse_counter, code, 1);
         } else {
@@ -979,6 +1036,9 @@ static void write_operator_register(gmdj_ym2612 *ym, uint8_t port,
             set_envelope_state(op, GMDJ_YM2612_DECAY, key_code);
         } else if (op->envelope_state == GMDJ_YM2612_DECAY &&
                    at_sustain(op, ym->discrete)) {
+            /* Just like SL zero at key-on, a live SL match occupies
+             * the current slot. Do not apply D2 until the next one. */
+            if (ym->bus_clock && op->key_on) op->attack_wait = 2;
             set_envelope_state(op, GMDJ_YM2612_SUSTAIN, key_code);
         } else {
             set_envelope_state(op, op->envelope_state, key_code);
@@ -1086,39 +1146,53 @@ static void begin_key_on(struct ym_operator *op, uint8_t key_code) {
  * requires a held key. Decay and sustain still contribute their rate
  * pulse, but only AFTER SSG inversion has been removed. Reversing that
  * order starts a release on the wrong side of the step. */
-static void prepare_manual_release(struct ym_operator *op, uint8_t key_code) {
+static void prepare_manual_release(struct ym_operator *op, uint8_t key_code, int gx) {
     uint16_t previous = op->envelope_before_step;
     op->manual_release = YM_MANUAL_RELEASE;
     if (!(op->ssg_eg & 8u)) {
         if (op->envelope < previous) op->envelope = previous;
         return;
     }
-    uint16_t level = op->ssg_inverted ? (512u - previous) & YM_ENV_MAX : previous;
+    /* On a falling manual key the GX direction clock still sees the
+     * old gate. For alternating repeats (A and E) at the boundary,
+     * release the newly inverted level. A slow attack can remain at
+     * exactly 512 for several scans: this selects 0 instead of 512
+     * or vice versa. Don't advance the persistent direction twice. */
+    int inverted = op->ssg_inverted;
+    if (gx && previous >= 512u && (op->ssg_eg & 0x0bu) == 0x0au)
+        inverted ^= 1;
+    uint16_t level = inverted ? (512u - previous) & YM_ENV_MAX : previous;
     if (!(op->ssg_eg & 1u) && previous >= 512u) {
         /* An already latched repeat is not cancelled by the falling
          * key. A saw resets phase, an alternating shape preserves it. */
         if (!(op->ssg_eg & 2u)) op->phase = 0;
-        unsigned rate = 2u * op->attack_rate + (key_code >> (3 - op->rate_scale));
-        if (rate >= 62u) level = 0;
-        if (op->envelope_state == GMDJ_YM2612_ATTACK)
+        /* Even when the previous slot was still in decay, a slow
+         * repeat takes the attack slot before entering release. */
+        int fast = instant_attack(op, key_code);
+        if (fast) level = 0;
+        if (op->envelope_state == GMDJ_YM2612_ATTACK || (gx && !fast))
             op->manual_release = YM_RELEASE_ON_REPEAT;
     }
-    op->envelope = level < 512u ? (uint16_t)(level + op->ssg_increment) : level;
+    /* Removing inversion can itself yield 512. In that case no
+     * decay step was applied, so this isn't a crossing sample. */
+    if (level >= 512u) op->ssg_increment = 0;
+    op->envelope = (uint16_t)(level + op->ssg_increment);
     op->ssg_inverted = 0;
 }
 
 /* Both the manual key register and a Timer A pulse release the audible
  * SSG level. Convert before changing state: RELEASE itself is never
- * inverted. An inverted full attack lands at 512, already silent. */
-static void release_key(struct ym_operator *op, uint8_t key_code) {
+ * inverted. A timer pulse can leave one last high-attenuation sample
+ * in the modulation path. finish_release retires it after output. */
+static void release_key(struct ym_operator *op, uint8_t key_code, int keep_crossing) {
     op->pulse_age = 0;
     op->sustain_age = 0;
     if (op->envelope_state == GMDJ_YM2612_OFF ||
         op->envelope_state == GMDJ_YM2612_RELEASE) return;
-    op->envelope = effective_envelope(op);
+    op->envelope = effective_envelope(op, 0);
     op->ssg_inverted = 0u;
     op->ssg_holding = 0u;
-    if ((op->ssg_eg & 8u) != 0u && op->envelope >= 512u &&
+    if (!keep_crossing && (op->ssg_eg & 8u) != 0u && op->envelope >= 512u &&
         !(op->manual_release && op->envelope_state == GMDJ_YM2612_ATTACK)) {
         op->envelope = YM_ENV_MAX;
         set_envelope_state(op, GMDJ_YM2612_OFF, key_code);
@@ -1158,7 +1232,9 @@ static void write_key(gmdj_ym2612 *ym, uint8_t value, int delayed_m1) {
         if (on != 0u && op->key_on == 0u) {
             /* Retrigger supersedes a coincident release step, even
              * if that step would have crossed the silence threshold. */
-            if (op->manual_release) op->envelope = op->envelope_before_step;
+            if (op->manual_release ||
+                (ym->discrete && op->envelope_state == GMDJ_YM2612_RELEASE))
+                op->envelope = op->envelope_before_step;
             op->key_on = 1u;
             begin_key_on(op, key_code);
             op->ssg_high_latch = 0;
@@ -1167,10 +1243,26 @@ static void write_key(gmdj_ym2612 *ym, uint8_t value, int delayed_m1) {
             if (ym->discrete && !op->envelope)
                 op->attack_wait = 2u + (op->sustain_threshold == 0);
         } else if (on == 0u && op->key_on != 0u) {
-            if (ym->discrete) prepare_manual_release(op, key_code);
+            if (ym->discrete)
+                prepare_manual_release(op, key_code, ym->bus_clock && !ym->early_timing);
             op->key_on = 0u;
             op->attack_wait = 0;
-            release_key(op, key_code);
+            /* A release that just crossed into silence has one last
+             * output. Test the level before the overlapping EG pulse. */
+            int crossed = op->ssg_increment && op->envelope >= 512 &&
+                          op->envelope - op->ssg_increment < 512;
+            /* At zero attenuation the attack-to-decay latch trails
+             * the final /3 pulse. Inversion can expose level 512 for
+             * that slot, unlike a note already settled in decay. */
+            int just_attacked = op->pulse_age == 2 && op->pulse_state == GMDJ_YM2612_ATTACK &&
+                                !op->envelope_before_step;
+            /* An instant SSG repeat already reads as decay here, but
+             * key-off still sees its last attack slot. An inverted
+             * level of zero gives one output at 512 before OFF. */
+            int just_repeated = op->ssg_prior_high && (op->ssg_eg & 9u) == 8u &&
+                                !op->envelope_before_step;
+            int repeating = op->manual_release == YM_RELEASE_ON_REPEAT || just_repeated;
+            release_key(op, key_code, ym->discrete && (crossed || just_attacked || repeating));
         }
     }
 }
@@ -1186,15 +1278,20 @@ static void csm_key_on(gmdj_ym2612 *ym) {
         uint8_t key_code = frequency_key_code(frequency_number, block);
         if (!op->key_on) {
             if (!ym->csm_key_off_pending) {
-                /* A fresh attack replaces a coincident release pulse. */
-                if (ym->discrete && op->envelope_state == GMDJ_YM2612_RELEASE)
+                /* A fresh attack replaces a coincident release pulse.
+                 * finish_release may already have retired the high
+                 * value as OFF. The key strobe still sees the pre-step
+                 * value, not the silence sentinel, on that scan. */
+                if (ym->discrete && (op->envelope_state == GMDJ_YM2612_RELEASE ||
+                    (op->envelope_state == GMDJ_YM2612_OFF && (op->ssg_eg & 8) &&
+                     op->ssg_high_latch && op->envelope_before_step >= 512)))
                     op->envelope = op->envelope_before_step;
                 begin_key_on(op, key_code);
                 op->ssg_high_latch = 0;
             } else if (op->envelope_state != GMDJ_YM2612_ATTACK) {
                 /* Consecutive pulses: resolve the previous crossing
                  * before latching TL again, without a release slot. */
-                update_ssg_envelope(op, key_code, ym->discrete);
+                update_ssg_envelope(op, key_code, ym->discrete, ym->bus_clock);
                 /* A held SSG normally clamps to silence. A continuous
                  * load replaces that clamp with the next TL value. */
                 if (op->ssg_holding) op->envelope = 0u;
@@ -1217,6 +1314,14 @@ static void csm_key_on(gmdj_ym2612 *ym) {
             op->envelope |= (uint16_t)(tl << 3);
         }
         if (!ym->discrete) continue;
+        /* GX reads the direction after a fresh TL crossing on an
+         * instant attack. The low-level model and unbuffered chip API
+         * read it before. Slow attacks and held pulses already clock
+         * the direction in update_ssg_envelope. */
+        if (ym->bus_clock && !ym->early_timing && !op->key_on &&
+            !ym->csm_key_off_pending && op->envelope_state != GMDJ_YM2612_ATTACK &&
+            (op->ssg_eg & 0x0au) == 0x0au && op->envelope >= 512u)
+            op->ssg_inverted ^= 1u;
         /* An instant attack writes zero BEFORE the TL strobe. If the
          * result is nonzero the EG hasn't reached decay yet. A high
          * SSG level instead needs the repeat/hold check at key-off. */
@@ -1244,11 +1349,11 @@ static void csm_key_off(gmdj_ym2612 *ym) {
         if (op->key_on == 0u) {
             /* Just like a manual key-off, a falling timer gate cannot
              * clock another attack increment on the way out. */
-            if (ym->discrete && op->envelope_state == GMDJ_YM2612_ATTACK &&
-                !(op->ssg_eg & 8u))
+            if (ym->discrete && op->envelope_state == GMDJ_YM2612_ATTACK)
                 op->envelope = op->envelope_before_step;
             if ((op->ssg_eg & 9u) == 8u && op->envelope >= 512u &&
-                op->envelope_state != GMDJ_YM2612_ATTACK) {
+                (ym->csm_release ? (ym->csm_fast_mask & (1u << index)) :
+                                   op->envelope_state != GMDJ_YM2612_ATTACK)) {
                 /* The CSM level crossed the SSG boundary on the same
                  * tick as key-off. The repeat wins before release.
                  * Non-alternating shapes also retrigger phase. */
@@ -1256,8 +1361,14 @@ static void csm_key_off(gmdj_ym2612 *ym) {
                 op->envelope = 0u;
                 op->ssg_inverted = 0u;
                 ym->csm_repeat_mask |= (uint8_t)(1u << index);
+            } else if (ym->discrete && (op->ssg_eg & 9u) == 8u &&
+                       op->envelope >= 512u && op->envelope_state == GMDJ_YM2612_ATTACK) {
+                /* A slow repeat also occupies the release slot. It
+                 * resets saw phase, but does not zero the envelope. */
+                op->manual_release = YM_RELEASE_ON_REPEAT;
+                if (!(op->ssg_eg & 2u)) op->phase = 0;
             }
-            release_key(op, frequency_key_code(frequency_number, block));
+            release_key(op, frequency_key_code(frequency_number, block), ym->discrete);
         }
     }
 }
@@ -1320,8 +1431,19 @@ static void timer_step(gmdj_ym2612 *ym) {
         }
     }
     if (csm_was_pending != 0u && csm_overflow == 0u) {
-        if (ym->discrete && !ym->csm_leave) ym->csm_release = 1;
-        else csm_key_off(ym);
+        if (ym->discrete && !ym->csm_leave) {
+            /* Release can wait for the manual key, but not for another
+             * rate write. SSG repeat tests AR again after the TL load. */
+            struct ym_channel *channel = &ym->channels[2];
+            ym->csm_fast_mask = 0;
+            for (unsigned i = 0; i < YM_OPERATORS; ++i) {
+                struct ym_operator *op = &channel->operators[i];
+                uint8_t code = current_operator_key_code(ym, channel, op);
+                if (instant_attack(op, code))
+                    ym->csm_fast_mask |= (uint8_t)(1u << i);
+            }
+            ym->csm_release = 1;
+        } else csm_key_off(ym);
     }
     ym->csm_key_off_pending = csm_overflow;
 }
@@ -1601,19 +1723,15 @@ void gmdj_ym2612_preview_pitch(gmdj_ym2612 *ym, uint8_t port, uint8_t address,
  * envelope preparation sample before the write, so the last usable latch is 12
  * clocks before the operator's 24-slot read. Relative to this step:
  * negative means already visible, zero means newly visible, +1 is late. */
-static int operator_scan(unsigned lane, unsigned pos, unsigned slot, unsigned ahead) {
+static int operator_scan(const gmdj_ym2612 *ym, unsigned lane, unsigned pos,
+                         unsigned slot, unsigned ahead) {
     unsigned read = lane + 6 * pos;
     unsigned arrival = (slot + 36 - read) / 24;
-    unsigned lead = 1u + (lane == 0) + (pos == 0);
+    /* CSM aligns M1 with the other operators for DT/MUL as well
+     * as the level, rate and SSG latches. */
+    int synced = lane == 2 && (ym->mode & 0xc0) == 0x80;
+    unsigned lead = 1u + (lane == 0) + (pos == 0 && !synced);
     return (int)(arrival + ahead) - (int)lead;
-}
-
-static int envelope_scan(const gmdj_ym2612 *ym, unsigned lane, unsigned pos,
-                         unsigned slot, unsigned ahead) {
-    /* Timer A aligns M1 with the other F3 operators. The rate, TL
-     * and SSG shape latches all lose the usual one-scan M1 lead. */
-    int synced_m1 = lane == 2 && !pos && (ym->mode & 0xc0) == 0x80;
-    return operator_scan(lane, pos, slot, ahead) + synced_m1;
 }
 
 void gmdj_ym2612_preview_route(gmdj_ym2612 *ym, uint8_t port, uint8_t address,
@@ -1621,7 +1739,6 @@ void gmdj_ym2612_preview_route(gmdj_ym2612 *ym, uint8_t port, uint8_t address,
     if (!ym || !ym->discrete || port > 1 || address < 0xb0 || address > 0xb2 ||
         slot < 1 || slot > 24 || ahead > 2) return;
     unsigned lane = port * 3u + (address & 3u);
-    if (lane == 2 && (ym->mode & 0xc0) == 0x80) return;
     struct ym_channel *ch = &ym->channels[lane];
     unsigned old = ch->algorithm | (ch->feedback << 3);
     if (old == (value & 63)) return;
@@ -1667,7 +1784,7 @@ void gmdj_ym2612_preview_mul(gmdj_ym2612 *ym, uint8_t port, uint8_t address,
     unsigned lane = port * 3u + (address & 3u);
     unsigned pos = (address >> 2) & 3;
     struct ym_operator *op = &ym->channels[lane].operators[register_slot_to_logical[pos]];
-    int scan = operator_scan(lane, pos, slot, ahead);
+    int scan = operator_scan(ym, lane, pos, slot, ahead);
     if (ahead && scan <= 0) op->scan_mul = 128u | value;
     if (!ahead && scan > 0) op->scan_mul = 128u | (op->detune << 4) | op->multiplier;
 }
@@ -1679,7 +1796,7 @@ void gmdj_ym2612_preview_tl(gmdj_ym2612 *ym, uint8_t port, uint8_t address,
     unsigned lane = port * 3u + (address & 3u);
     unsigned pos = (address >> 2) & 3;
     struct ym_operator *op = &ym->channels[lane].operators[register_slot_to_logical[pos]];
-    int scan = envelope_scan(ym, lane, pos, slot, ahead);
+    int scan = operator_scan(ym, lane, pos, slot, ahead);
     uint8_t *level = &op->scan_level;
     if (lane == 2 && (ym->mode & 0xc0) == 0x80) {
         /* Timer A takes TL into the EG, not the output adder. */
@@ -1687,6 +1804,23 @@ void gmdj_ym2612_preview_tl(gmdj_ym2612 *ym, uint8_t port, uint8_t address,
     }
     if (ahead && scan <= 0) *level = 128u | value;
     if (!ahead && scan > 0) *level = 128u | op->total_level;
+}
+
+/* A scheduled shape write is already aligned to the operator read.
+ * An ordinary decay or a held SSG level can already have bit 9 set.
+ * That bit did not request a repeat or mute under the new shape. Let
+ * the next scan latch it, including the rate for an instant restart. */
+static void scan_ssg_shape(struct ym_operator *op, uint8_t value, uint8_t code) {
+    if (op->ssg_eg == (value & 15u)) return;
+    /* A pending repeat still uses the OLD saw/triangle for phase and
+     * direction. Consume it once, before changing the output polarity. */
+    if (op->key_on && op->ssg_high_latch && (op->ssg_eg & 9u) == 8u) {
+        update_ssg_envelope(op, code, 1, 1);
+        op->ssg_high_latch = 0;
+    }
+    int relatch = (value & 8u) && (!(op->ssg_eg & 8u) || op->ssg_holding);
+    write_ssg_shape(op, value, code, relatch ? 0 : 1, op->key_on);
+    if (relatch && op->key_on) op->ssg_high_latch = 0;
 }
 
 void gmdj_ym2612_scan_ssg(gmdj_ym2612 *ym, uint8_t port, uint8_t address,
@@ -1701,10 +1835,10 @@ void gmdj_ym2612_scan_ssg(gmdj_ym2612 *ym, uint8_t port, uint8_t address,
     unsigned pos = (address >> 2) & 3;
     struct ym_channel *channel = &ym->channels[lane];
     struct ym_operator *op = &channel->operators[register_slot_to_logical[pos]];
-    int scan = envelope_scan(ym, lane, pos, slot, ahead);
+    int scan = operator_scan(ym, lane, pos, slot, ahead);
     if (!ahead) ym->registers[port][address] = value;
     if (scan == 0)
-        write_ssg_shape(op, value, current_operator_key_code(ym, channel, op), 1, op->key_on);
+        scan_ssg_shape(op, value, current_operator_key_code(ym, channel, op));
     else if (!ahead && scan > 0)
         op->ssg_late = 0x80 | value;
 }
@@ -1775,7 +1909,11 @@ void gmdj_ym2612_write(gmdj_ym2612 *ym, uint8_t port,
             break;
         }
     }
-    if (part == 0u && address >= 0xa8u && address <= 0xaeu) {
+    /* In split mode both banks feed the same AC-AE high latch on the
+     * discrete chip. Only bank zero's A8-AA commit a pitch to F3.
+     * Keep this latch separate from A4-A6 and preserve legacy bank 0. */
+    if (address >= 0xa8u && address <= 0xaeu &&
+        (part == 0u || (ym->discrete && address >= 0xacu))) {
         write_special_frequency(ym, address, value);
     } else if (address >= 0x30u && address <= 0x9fu) {
         unsigned overlap = register_overlap(!part && !(address & 3u), (address >> 2) & 3u);
@@ -1799,7 +1937,7 @@ void gmdj_ym2612_scan_envelope(gmdj_ym2612 *ym, uint8_t port,
     }
     /* Sample the rate exactly once, at the operator's own latch. F1
      * can see an edit two scans ahead; a late M2 can miss this pulse. */
-    int scan = envelope_scan(ym, lane, pos, slot, ahead);
+    int scan = operator_scan(ym, lane, pos, slot, ahead);
     if (!ahead) ym->registers[port][address] = value;
     if (scan == 0) write_operator_register(ym, port, address, value, 0);
     else if (!ahead && scan > 0)
@@ -1819,7 +1957,7 @@ void gmdj_ym2612_write_sl_rr(gmdj_ym2612 *ym, uint8_t port,
         return;
     }
     /* Only replay a pending release pulse that sampled the new rate. */
-    int scan = operator_scan(lane, pos, slot, 0);
+    int scan = operator_scan(ym, lane, pos, slot, 0);
     ym->registers[port][address] = value;
     write_operator_register(ym, port, address, value, scan < 0 ? (unsigned)-scan : 0);
 }
@@ -1885,6 +2023,10 @@ void gmdj_ym2612_step(gmdj_ym2612 *ym, int32_t channels[6],
             operator_frequency(ym, channel_index, operator_index,
                                &frequency_number, &block);
             struct ym_operator *op = &ym->channels[channel_index].operators[operator_index];
+            /* F3 M1 normally runs one scan ahead. At CSM entry its
+             * existing output is reused. Keep the pre-step envelope
+             * too: the incoming attack can replace that release pulse. */
+            if (ym->csm_join && channel_index == 2 && operator_index == 0) continue;
             /* Resolve a fresh TL crossing with the automatic release,
              * not as a held manual note before its first output. */
             if (channel_index == 2u && ym->csm_key_off_pending &&
@@ -1895,8 +2037,16 @@ void gmdj_ym2612_step(gmdj_ym2612 *ym, int32_t channels[6],
             if (op->attack_wait == 2 && op->envelope_state == GMDJ_YM2612_SUSTAIN)
                 op->sustain_age = 1;
             op->ssg_prior_high = op->ssg_high_latch;
-            update_ssg_envelope(op, frequency_key_code(frequency_number, block), ym->discrete);
-            op->ssg_high_latch = op->envelope >= 512u;
+            uint8_t code = frequency_key_code(frequency_number, block);
+            update_ssg_envelope(op, code, ym->discrete, ym->bus_clock);
+            /* Use the same pending pitch as the phase and EG pulse
+             * below, without committing it ahead of the register write. */
+            const struct ym_channel *ch = &ym->channels[channel_index];
+            if (ch->preview_mask & (1u << operator_index)) {
+                uint16_t pitch = ch->preview_pitch[operator_index];
+                code = frequency_key_code(pitch & 2047u, pitch >> 11);
+            }
+            latch_ssg_level(op, code);
             op->envelope_before_step = op->envelope;
             op->ssg_increment = 0;
         }
@@ -1979,7 +2129,10 @@ void gmdj_ym2612_step(gmdj_ym2612 *ym, int32_t channels[6],
                     op->manual_release = YM_MANUAL_RELEASE;
                     continue;
                 }
-                if (ym->discrete && finish_ssg_release(op)) continue;
+                /* On CSM entry the held M1 does not consume a second
+                 * slot, even if its previous release just crossed 511. */
+                if (ym->csm_join && channel_index == 2 && operator_index == 0) continue;
+                if (ym->discrete && finish_release(op)) continue;
                 /* Relative to the F3 carrier, F1 and M1 each see the
                  * new EG count one native sample earlier. Both offsets
                  * apply to F1 M1. CSM aligns all four F3 slots instead.
@@ -1987,6 +2140,11 @@ void gmdj_ym2612_step(gmdj_ym2612 *ym, int32_t channels[6],
                 int synced = channel_index == 2 && ((ym->mode & 0xc0u) == 0x80u || ym->csm_leave);
                 unsigned lead = (channel_index == 0) + (operator_index == 0 && !synced);
                 if (ym->discrete && (ym->envelope_subcycle + lead) % 3u) continue;
+                /* An automatic attack takes a slot even when AR is
+                 * instant. At the falling gate D1/D2 must not advance.
+                 * A continuing timer pulse or manual key stays held. */
+                if (ym->discrete && channel_index == 2 && ym->csm_key_off_pending &&
+                    !op->key_on && ym->timer_a_counter != 1023u) continue;
                 if (op->attack_wait && !(op->attack_wait == 1 && op->sustain_age == 2)) continue;
                 operator_frequency(ym, channel_index, operator_index,
                                    &frequency_number, &block);
@@ -2040,7 +2198,7 @@ void gmdj_ym2612_step(gmdj_ym2612 *ym, int32_t channels[6],
             }
             if (op->ssg_late) {
                 uint8_t code = current_operator_key_code(ym, &ym->channels[i], op);
-                write_ssg_shape(op, op->ssg_late, code, 1, op->key_on);
+                scan_ssg_shape(op, op->ssg_late, code);
                 op->ssg_late = 0;
             }
         }
@@ -2188,7 +2346,7 @@ void gmdj_ym2612_get_state(const gmdj_ym2612 *ym,
             target->phase_increment = source->phase_increment;
             target->envelope = source->envelope;
             target->effective_envelope = (ym->registers[0][0x21] & 0x20u) ?
-                                         0u : effective_envelope(source);
+                                         0u : effective_envelope(source, 0);
             target->multiplier = source->multiplier;
             target->detune = source->detune;
             target->total_level = source->total_level;

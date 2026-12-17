@@ -131,8 +131,9 @@ void gmdj_ym2612_step(gmdj_ym2612 *ym, int32_t channels[6],
  * in the host scan (0..23) once after reset. Present $2A-$2C and pan
  * at ahead=1 and 2, then read one L/R pair per lane after each step. */
 void gmdj_ym2612_converter_origin(gmdj_ym2612 *ym, unsigned slot);
-/* After reset: select first-clock output, broadcast latch and earlier
- * $21 sign read (experimental). The default is GX fourth-clock output. */
+/* After bus reset: select first-clock output, broadcast latch, earlier
+ * $21 sign and CSM/SSG direction reads (experimental low-level model).
+ * The default is GX fourth-clock output. */
 void gmdj_ym2612_set_early_timing(gmdj_ym2612 *ym, int early);
 void gmdj_ym2612_converter_write(gmdj_ym2612 *ym, uint8_t port, uint8_t address,
                                  uint8_t value, unsigned slot, unsigned ahead);

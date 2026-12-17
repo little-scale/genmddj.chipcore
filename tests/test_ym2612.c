@@ -559,6 +559,18 @@ static int test_shared_frequency_latch(void) {
         CHECK(state.channels[3].frequency_number == 0x3c3);
         CHECK(state.channels[1].block == (discrete ? 2 : 3));
         CHECK(state.channels[1].frequency_number == (discrete ? 0x284 : 0x384));
+
+        /* PAL W change during pitched PERC: bank 1 AC replaces bank
+         * 0 AE, but only bank 0 A8 commits to logical operator 3. */
+        gmdj_ym2612_write(ym, 0, 0x27, 0x40);
+        gmdj_ym2612_write(ym, 0, 0x36, 1);
+        gmdj_ym2612_write(ym, 0, 0xae, 0x1c);
+        gmdj_ym2612_write(ym, 1, 0xac, 0x1b);
+        gmdj_ym2612_write(ym, 0, 0xa8, 0xce);
+        gmdj_ym2612_write(ym, 1, 0xa8, 0x13);
+        gmdj_ym2612_get_state(ym, &state);
+        CHECK(state.channels[2].operators[2].phase_increment ==
+              ((discrete ? 0x3ceu : 0x4ceu) << 14));
     }
     free(memory);
     return 1;
@@ -1250,6 +1262,72 @@ static uint32_t csm_trial(gmdj_ym2612 *ym, uint32_t hash, unsigned pos, unsigned
     return hash;
 }
 
+/* Timer A keys F3 while algorithm and feedback change mid-scan.
+ * Observe all carriers, not just the operator receiving the edit. */
+static uint32_t csm_route_trial(gmdj_ym2612 *ym, uint32_t hash,
+                                unsigned alg, unsigned slot, unsigned mode) {
+    int32_t channels[6], left, right;
+    gmdj_ym2612_reset_discrete_bus(ym);
+    for (unsigned i = 0; i < 4; ++i) {
+        gmdj_ym2612_write(ym, 0, 0x32+4*i, i+1);
+        gmdj_ym2612_write(ym, 0, 0x42+4*i, 6+4*i);
+        gmdj_ym2612_write(ym, 0, 0x52+4*i, 31);
+        gmdj_ym2612_write(ym, 0, 0x82+4*i, 255);
+    }
+    gmdj_ym2612_write(ym, 0, 0xb2, 0x30 | alg);
+    gmdj_ym2612_write(ym, 0, 0xb6, 0xc0);
+    gmdj_ym2612_write(ym, 0, 0xa6, 34);
+    gmdj_ym2612_write(ym, 0, 0xa2, 132);
+    gmdj_ym2612_write(ym, 0, 0xac, 34);
+    for (unsigned a = 0xa8; a <= 0xaa; ++a)
+        gmdj_ym2612_write(ym, 0, a, 132);
+    gmdj_ym2612_write(ym, 0, 0x24, 248);
+    gmdj_ym2612_write(ym, 0, 0x27, 0x40);
+    for (unsigned scan = 1; scan+2 < 192; ++scan) {
+        if (scan >= 62 && scan <= 64)
+            gmdj_ym2612_scan_mode(ym, 0x81, 12, 64-scan);
+        if (scan >= 94 && scan < 158 && (scan-94)%8 <= 2) {
+            unsigned edit = (scan-94)/8;
+            unsigned ahead = 2 - (scan-94)%8;
+            unsigned feedback = mode == 0 ? 6 : edit;
+            unsigned algorithm = mode == 1 ? alg : (alg+edit+1) & 7;
+            uint8_t value = (feedback << 3) | algorithm;
+            gmdj_ym2612_preview_route(ym, 0, 0xb2, value, slot, ahead);
+            if (!ahead) gmdj_ym2612_write(ym, 0, 0xb2, value);
+        }
+        gmdj_ym2612_step(ym, channels, &left, &right);
+        if (scan+2 >= 52)
+            hash = (hash ^ (uint16_t)(channels[2]/32)) * 16777619u;
+    }
+    return hash;
+}
+
+/* GX Nuked ch_out signatures, scans [52,192). Rows: algorithm only,
+ * feedback only, then both. Columns: starting algorithm. See FIDELITY.md. */
+static int test_csm_route_edits(void) {
+    static const uint32_t expected[3][8] = {
+        {0x0d207d76u, 0xd454e704u, 0xd7db2cf1u, 0xb9d6dfe1u,
+         0x1244f9edu, 0xf43d1e3au, 0xc6572425u, 0xfeb748a5u},
+        {0x00bd9fa9u, 0xd9c7aea9u, 0x38e6cd81u, 0x53019258u,
+         0x6fd97fc8u, 0x005cc18cu, 0x5f80f616u, 0x748f2dc6u},
+        {0x5393a0c4u, 0x5bce81ecu, 0xeab9a4b6u, 0x62e858deu,
+         0xe831f9a8u, 0x879a062fu, 0xf30b4bedu, 0x3c5f03b0u}
+    };
+    void *memory;
+    gmdj_ym2612 *ym = new_ym(&memory);
+    CHECK(ym != NULL);
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        for (unsigned alg = 0; alg < 8; ++alg) {
+            uint32_t hash = 2166136261u;
+            for (unsigned slot = 1; slot <= 24; ++slot)
+                hash = csm_route_trial(ym, hash, alg, slot, mode);
+            CHECK(hash == expected[mode][alg]);
+        }
+    }
+    free(memory);
+    return 1;
+}
+
 static int test_discrete_csm_edits(void) {
     static const uint32_t expected[] = {
         0x2de59c4e, 0x6967ac28, 0xa7b839de, 0xdcfd403f, 0xbb312251
@@ -1719,6 +1797,7 @@ int main(void) {
     RUN(test_csm_reload_and_consecutive_key_timing);
     RUN(test_buffered_csm_transitions);
     RUN(test_discrete_csm_edits);
+    RUN(test_csm_route_edits);
     RUN(test_f3_split_pitch_and_live_ssg);
     RUN(test_csm_level_and_manual_key);
     RUN(test_csm_releases_ssg_at_audible_level);
